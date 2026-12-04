@@ -26,6 +26,25 @@ def db():
         conn.close()
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """对旧快照库做 additive 迁移：只加表/列，不删不改旧账。"""
+    budget_cols = _table_columns(conn, "budget")
+    if "bag_key" not in budget_cols:
+        conn.execute("ALTER TABLE budget ADD COLUMN bag_key TEXT NOT NULL DEFAULT '主袋'")
+    if "bag_label" not in budget_cols:
+        conn.execute("ALTER TABLE budget ADD COLUMN bag_label TEXT NOT NULL DEFAULT ''")
+
+    probe_cols = _table_columns(conn, "probes")
+    if "baseline_celsius" not in probe_cols:
+        conn.execute("ALTER TABLE probes ADD COLUMN baseline_celsius REAL NOT NULL DEFAULT 0")
+        # 旧库没有基线：以当前温度为基线，温差从 0 起记（副芯壳温差因此记〇）
+        conn.execute("UPDATE probes SET baseline_celsius = celsius WHERE baseline_celsius = 0")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         '''
@@ -39,6 +58,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           board_id INTEGER NOT NULL,
           name TEXT NOT NULL,
           celsius REAL NOT NULL,
+          baseline_celsius REAL NOT NULL DEFAULT 0,
           alive TEXT NOT NULL DEFAULT '是',
           at TEXT NOT NULL
         );
@@ -50,7 +70,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS budget (
           board_id INTEGER PRIMARY KEY,
           points_left INTEGER NOT NULL,
-          points_cap INTEGER NOT NULL
+          points_cap INTEGER NOT NULL,
+          bag_key TEXT NOT NULL DEFAULT '主袋',
+          bag_label TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS cool_state (
           board_id INTEGER PRIMARY KEY,
@@ -111,5 +133,47 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        -- 全局设置：预算归属听法（一次只听一种，切换轮次不得翻听）
+        CREATE TABLE IF NOT EXISTS app_setting (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
+        -- 预算变动流水（对拍账）：种子/扣点/重置/合并转出转入 逐笔留痕
+        CREATE TABLE IF NOT EXISTS budget_movement (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          delta INTEGER NOT NULL,
+          balance_after INTEGER NOT NULL,
+          ref TEXT NOT NULL DEFAULT '',
+          at TEXT NOT NULL
+        );
+        -- 视图合并听法下的跨芯转记（不可变）
+        CREATE TABLE IF NOT EXISTS budget_transfer (
+          id INTEGER PRIMARY KEY,
+          from_board_id INTEGER NOT NULL,
+          to_board_id INTEGER NOT NULL,
+          amount INTEGER NOT NULL,
+          mode TEXT NOT NULL,
+          switch_id INTEGER,
+          at TEXT NOT NULL
+        );
+        -- 切板芯拓印与半截切换意向：预备未确认 / 直接 / 已确认 / 已中止
+        CREATE TABLE IF NOT EXISTS board_switch (
+          id INTEGER PRIMARY KEY,
+          from_board_id INTEGER,
+          to_board_id INTEGER NOT NULL,
+          phase TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          from_left INTEGER,
+          to_left_before INTEGER,
+          to_left_after INTEGER,
+          transfer_id INTEGER,
+          note TEXT NOT NULL DEFAULT '',
+          at TEXT NOT NULL,
+          confirmed_at TEXT
+        );
         '''
     )
+    migrate(conn)

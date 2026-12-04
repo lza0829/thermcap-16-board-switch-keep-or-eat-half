@@ -9,7 +9,9 @@ export default function Trail() {
   return (
     <div>
       <h1>烫迹</h1>
-      <p className="lead">升档、降档、许写、加压、急冷事件流水。</p>
+      <p className="lead">升档、降档、许写、加压、急冷、切板与合并转记事件流水（只列当前板芯）。
+        <span className="stamp-inline">拓印：{data?.拓印 ?? "-"}</span>
+      </p>
       {err && <div className="err">{err}</div>}
       <div className="card">
         <table>

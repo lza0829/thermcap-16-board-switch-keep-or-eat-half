@@ -1,5 +1,6 @@
 import React from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
+import BoardStampBar from "./components/BoardStampBar";
 import Probe from "./pages/Probe";
 import Tier from "./pages/Tier";
 import Admit from "./pages/Admit";
@@ -35,7 +36,7 @@ export default function App() {
         <div className="brand-mark">烫</div>
         <div>
           <div className="brand-name">烫限匣</div>
-          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、许写回执和热预算必须对得上。</div>
+          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、许写回执和热预算必须对得上；切板芯时余量归属只听一种账法。</div>
         </div>
       </header>
       <nav className="topnav">
@@ -45,6 +46,7 @@ export default function App() {
           </NavLink>
         ))}
       </nav>
+      <BoardStampBar />
       <main className="stage">
         <Routes>
             <Route path="/" element={<Probe />} />

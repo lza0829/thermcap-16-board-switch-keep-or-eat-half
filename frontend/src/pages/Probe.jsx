@@ -24,7 +24,7 @@ export default function Probe() {
           <div className="card" key={p.id}>
             <h2>{p.name}</h2>
             <div className="metric">{Number(p.celsius).toFixed(1)}</div>
-            <div className="muted">存活 {p.alive} · {p.at}</div>
+            <div className="muted">温差 {Number(p.温差 ?? 0).toFixed(1)}℃ · 存活 {p.alive} · {p.at}</div>
           </div>
         ))}
       </div>

@@ -9,7 +9,9 @@ export default function Verify() {
   return (
     <div>
       <h1>烫核</h1>
-      <p className="lead">探温、档位、预算、冷却投影放在一屏。听册还是听实测，题面再钉。</p>
+      <p className="lead">探温、档位、预算、冷却投影放在一屏。听册还是听实测，题面再钉。
+        <span className="stamp-inline">拓印：{data?.拓印 ?? `#${data?.板芯 ?? "-"}`}</span>
+      </p>
       {err && <div className="err">{err}</div>}
       <div className="grid">
         <div className="card"><h2>档位</h2><div className="metric">{data?.档位 ?? "-"}</div></div>

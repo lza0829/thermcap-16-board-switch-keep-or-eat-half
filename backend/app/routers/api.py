@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from app.db import db
 from app.services.common import now, row_dict
 from app.services import thermal as th
+from app.services import attribution as attr
 
 router = APIRouter()
 
@@ -36,6 +37,14 @@ class BoardIn(BaseModel):
     board_id: int
 
 
+class IntentIn(BaseModel):
+    id: int
+
+
+class PolicyIn(BaseModel):
+    mode: str
+
+
 class InflightIn(BaseModel):
     payload: str = Field(min_length=1, max_length=64)
 
@@ -45,6 +54,16 @@ class InflightFinishIn(BaseModel):
     success: bool = True
 
 
+def _probe_dict(r) -> dict:
+    d = row_dict(r)
+    try:
+        baseline = float(r["baseline_celsius"])
+    except (IndexError, KeyError):
+        baseline = float(r["celsius"])
+    d["温差"] = round(float(r["celsius"]) - baseline, 1)
+    return d
+
+
 @router.get("/探温")
 def list_probes():
     with db() as conn:
@@ -52,14 +71,23 @@ def list_probes():
         rows = conn.execute(
             "SELECT * FROM probes WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
-        return {"板芯": bid, "探头": [row_dict(r) for r in rows], "最高": th.max_probe_c(conn, bid)}
+        return {
+            "板芯": bid,
+            "拓印": attr.board_stamp(conn, bid),
+            "探头": [_probe_dict(r) for r in rows],
+            "最高": th.max_probe_c(conn, bid),
+        }
 
 
 @router.get("/档位")
 def get_tier():
     with db() as conn:
         bid = th.active_board_id(conn)
-        return {"板芯": bid, "档位": th.get_tier(conn, bid)}
+        return {
+            "板芯": bid,
+            "拓印": attr.board_stamp(conn, bid),
+            "档位": th.get_tier(conn, bid),
+        }
 
 
 @router.post("/档位/手动")
@@ -71,7 +99,7 @@ def set_tier_manual(body: TierIn):
             raise HTTPException(400, "温规已冻结，拒手动改档")
         th.set_tier(conn, bid, body.tier, "手动")
         th.refresh_verify(conn, bid)
-        return {"板芯": bid, "档位": body.tier}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "档位": body.tier}
 
 
 @router.get("/许写")
@@ -82,9 +110,14 @@ def list_writes():
             "SELECT * FROM write_log WHERE board_id=? ORDER BY id DESC LIMIT 30", (bid,)
         ).fetchall()
         kv = conn.execute(
-            "SELECT key, value FROM store_kv WHERE board_id=?", (bid,)
+            "SELECT board_id, key, value FROM store_kv WHERE board_id=?", (bid,)
         ).fetchall()
-        return {"板芯": bid, "回执": [row_dict(r) for r in rows], "落点": [row_dict(r) for r in kv]}
+        return {
+            "板芯": bid,
+            "拓印": attr.board_stamp(conn, bid),
+            "回执": [row_dict(r) for r in rows],
+            "落点": [row_dict(r) for r in kv],
+        }
 
 
 @router.post("/许写")
@@ -103,24 +136,26 @@ def do_write(body: WriteIn):
         elif left < cost:
             result = "失败:预算不足"
         else:
-            left2 = left - cost
-            conn.execute(
-                "UPDATE budget SET points_left=? WHERE board_id=?", (left2, bid)
-            )
+            left = attr.spend_budget(conn, bid, cost, "许写扣点", body.payload[:24])
             conn.execute(
                 "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
                 "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
                 (bid, "样本", body.payload),
             )
-            left = left2
         conn.execute(
             "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, at) "
             "VALUES (?,?,?,?,?,?)",
-            (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
+            (bid, body.payload, result, tier, left, now()),
         )
         th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
         th.refresh_verify(conn, bid)
-        return {"结果": result, "档位": tier, "预算余": left}
+        return {
+            "结果": result,
+            "档位": tier,
+            "预算余": left,
+            "板芯": bid,
+            "拓印": attr.board_stamp(conn, bid),
+        }
 
 
 @router.get("/负载")
@@ -130,7 +165,7 @@ def list_load():
         rows = conn.execute(
             "SELECT * FROM load_log WHERE board_id=? ORDER BY id DESC LIMIT 30", (bid,)
         ).fetchall()
-        return {"板芯": bid, "记录": [row_dict(r) for r in rows]}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "记录": [row_dict(r) for r in rows]}
 
 
 @router.post("/负载/加压")
@@ -154,7 +189,7 @@ def load_up(body: LoadIn):
             "UPDATE cool_state SET remain_sec=? WHERE board_id=?", (cool_sec, bid)
         )
         th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid), "板芯": bid}
 
 
 @router.post("/负载/卸压")
@@ -173,7 +208,7 @@ def load_down(body: LoadIn):
         th.add_event(conn, bid, "卸压", f"-{delta}")
         th.maybe_auto_tier(conn, bid)
         th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid), "板芯": bid}
 
 
 @router.get("/冷却")
@@ -181,7 +216,7 @@ def get_cool():
     with db() as conn:
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
-        return {"板芯": bid, "冷却": row_dict(row)}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "冷却": row_dict(row)}
 
 
 @router.post("/冷却/滴答")
@@ -206,20 +241,17 @@ def cool_tick(body: CoolTickIn):
 def get_budget():
     with db() as conn:
         bid = th.active_board_id(conn)
-        left, cap = th.get_budget(conn, bid)
-        return {"板芯": bid, "余量": left, "上限": cap}
+        return attr.budget_view(conn, bid)
 
 
 @router.post("/预算/重置")
 def reset_budget():
     with db() as conn:
         bid = th.active_board_id(conn)
-        row = conn.execute("SELECT points_cap FROM budget WHERE board_id=?", (bid,)).fetchone()
-        cap = int(row["points_cap"])
-        conn.execute("UPDATE budget SET points_left=? WHERE board_id=?", (cap, bid))
+        cap = attr.reset_budget(conn, bid)
         th.add_event(conn, bid, "预算重置", str(cap))
         th.refresh_verify(conn, bid)
-        return {"余量": cap, "上限": cap}
+        return {"余量": cap, "上限": cap, "板芯": bid, "拓印": attr.board_stamp(conn, bid)}
 
 
 @router.get("/板芯")
@@ -229,23 +261,95 @@ def list_boards():
         return {"板芯": [row_dict(r) for r in rows]}
 
 
+@router.get("/板芯/当前")
+def current_board():
+    with db() as conn:
+        board = attr.current_board(conn)
+        policy = attr.policy_view(conn)
+        return {
+            "板芯": board,
+            "拓印": attr.stamp_text(board["id"], board["name"]),
+            "听法": policy["听法"],
+            "听法名": policy["听法名"],
+        }
+
+
 @router.post("/板芯/切换")
 def switch_board(body: BoardIn):
     with db() as conn:
-        exists = conn.execute("SELECT id FROM boards WHERE id=?", (body.board_id,)).fetchone()
-        if not exists:
+        try:
+            return attr.switch_board(conn, body.board_id)
+        except attr.BoardNotFound:
             raise HTTPException(404, "板芯不存在")
-        conn.execute("UPDATE boards SET active='否'")
-        conn.execute("UPDATE boards SET active='是' WHERE id=?", (body.board_id,))
-        th.add_event(conn, body.board_id, "切板芯", "")
-        th.refresh_verify(conn, body.board_id)
-        return {"当前": body.board_id}
+
+
+@router.post("/板芯/切换/预备")
+def switch_prepare(body: BoardIn):
+    with db() as conn:
+        try:
+            return attr.prepare_switch(conn, body.board_id)
+        except attr.BoardNotFound:
+            raise HTTPException(404, "板芯不存在")
+
+
+@router.post("/板芯/切换/确认")
+def switch_confirm(body: IntentIn):
+    with db() as conn:
+        try:
+            return attr.confirm_intent(conn, body.id)
+        except attr.BoardNotFound:
+            raise HTTPException(404, "切换意向不存在")
+        except attr.IntentStateError as e:
+            raise HTTPException(400, str(e))
+
+
+@router.post("/板芯/切换/中止")
+def switch_abort(body: IntentIn):
+    with db() as conn:
+        try:
+            return attr.abort_intent(conn, body.id)
+        except attr.BoardNotFound:
+            raise HTTPException(404, "切换意向不存在")
+        except attr.IntentStateError as e:
+            raise HTTPException(400, str(e))
+
+
+@router.get("/板芯/切换/在途")
+def switch_pending():
+    with db() as conn:
+        return {"在途": attr.get_pending_intent(conn)}
+
+
+@router.get("/归属策略")
+def get_policy():
+    with db() as conn:
+        return attr.policy_view(conn)
+
+
+@router.post("/归属策略")
+def set_policy(body: PolicyIn):
+    with db() as conn:
+        try:
+            mode = attr.set_mode(conn, body.mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        bid = th.active_board_id(conn)
+        th.add_event(conn, bid, "归属策略", f"切换听法为{attr.MODE_NAMES[mode]}（一次只听一种）")
+        th.refresh_verify(conn, bid)
+        return attr.policy_view(conn)
+
+
+@router.get("/对账")
+def reconcile():
+    with db() as conn:
+        return attr.reconcile(conn)
 
 
 @router.get("/温规")
 def get_rules():
     with db() as conn:
-        return {"温规": row_dict(th.get_rules(conn))}
+        bid = th.active_board_id(conn)
+        return {"温规": row_dict(th.get_rules(conn)), "板芯": bid, "拓印": attr.board_stamp(conn, bid)}
 
 
 @router.post("/温规")
@@ -269,7 +373,7 @@ def set_rules(body: RulesIn):
         bid = th.active_board_id(conn)
         th.add_event(conn, bid, "改温规", ",".join(fields))
         th.refresh_verify(conn, bid)
-        return {"温规": row_dict(th.get_rules(conn))}
+        return {"温规": row_dict(th.get_rules(conn)), "板芯": bid, "拓印": attr.board_stamp(conn, bid)}
 
 
 @router.get("/烫迹")
@@ -279,7 +383,7 @@ def list_events():
         rows = conn.execute(
             "SELECT * FROM events WHERE board_id=? ORDER BY id DESC LIMIT 50", (bid,)
         ).fetchall()
-        return {"板芯": bid, "事件": [row_dict(r) for r in rows]}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "事件": [row_dict(r) for r in rows]}
 
 
 @router.get("/半烫")
@@ -289,7 +393,7 @@ def list_inflight():
         rows = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? ORDER BY id DESC", (bid,)
         ).fetchall()
-        return {"板芯": bid, "在途": [row_dict(r) for r in rows]}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "在途": [row_dict(r) for r in rows]}
 
 
 @router.post("/半烫/开始")
@@ -320,7 +424,7 @@ def inflight_finish(body: InflightFinishIn):
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT * FROM inflight WHERE id=?", (body.id,)).fetchone()
         if not row or row["board_id"] != bid:
-            raise HTTPException(404, "半烫行不存在")
+            raise HTTPException(404, "半烫行不存在或不属于当前板芯")
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
         tier_now = th.get_tier(conn, bid)
@@ -336,9 +440,7 @@ def inflight_finish(body: InflightFinishIn):
                 state = "失败收口"
                 detail = "预算不足"
             else:
-                conn.execute(
-                    "UPDATE budget SET points_left=? WHERE board_id=?", (left - cost, bid)
-                )
+                left = attr.spend_budget(conn, bid, cost, "半烫收口扣点", f"半烫#{body.id}")
                 conn.execute(
                     "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
                     "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
@@ -352,7 +454,7 @@ def inflight_finish(body: InflightFinishIn):
         conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
         th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
         th.refresh_verify(conn, bid)
-        return {"状态": state, "说明": detail, "现档": tier_now}
+        return {"状态": state, "说明": detail, "现档": tier_now, "板芯": bid}
 
 
 @router.get("/烫核")
@@ -365,6 +467,7 @@ def get_verify():
         ).fetchall()
         return {
             "板芯": bid,
+            "拓印": attr.board_stamp(conn, bid),
             "投影": [row_dict(r) for r in rows],
             "档位": th.get_tier(conn, bid),
             "最高": th.max_probe_c(conn, bid),
@@ -377,7 +480,7 @@ def get_force_cool():
     with db() as conn:
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
-        return {"板芯": bid, "急冷": row_dict(row)}
+        return {"板芯": bid, "拓印": attr.board_stamp(conn, bid), "急冷": row_dict(row)}
 
 
 @router.post("/急冷")
@@ -398,6 +501,7 @@ def force_cool():
         return {
             "最高": th.max_probe_c(conn, bid),
             "档位": th.get_tier(conn, bid),
+            "板芯": bid,
             "冷却": row_dict(
                 conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
             ),
